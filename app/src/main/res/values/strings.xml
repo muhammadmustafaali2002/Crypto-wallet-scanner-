@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">BIP-39 Scanner</string>
+    <string name="status_idle">Idle</string>
+    <string name="status_scanning">Scanning active</string>
+    <string name="status_throttled">RPC throttled — backing off</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="notif_channel_scanner_name">Background Scanner</string>
+    <string name="notif_channel_scanner_desc">Ongoing status for continuous background BIP-39 wallet scanning</string>
+    <string name="notif_channel_hits_name">Discovered Wallets</string>
+    <string name="notif_channel_hits_desc">High-priority alerts when a wallet with balance or transaction history is found</string>
+    <string name="notif_scanning_title">BIP-39 Scanner Running</string>
+    <string name="notif_hit_title">Wallet Discovered!</string>
+    <string name="bg_service_active">BG SERVICE ACTIVE</string>
+    <string name="bg_notification_hint">Notifications disabled — scanning continues in background. Stop anytime from this dashboard.</string>
+</resources>

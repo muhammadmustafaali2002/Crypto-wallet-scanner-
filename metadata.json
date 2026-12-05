@@ -1,0 +1,8 @@
+{
+  "name": "Remix BIP-39 Scanner",
+  "description": "Fast BIP-39 mnemonic phrase generator and Ethereum wallet scanner with real-time balance and nonce verification",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
