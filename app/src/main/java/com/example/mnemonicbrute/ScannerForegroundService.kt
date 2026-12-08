@@ -248,7 +248,8 @@ class ScannerForegroundService : Service() {
     private fun buildOngoingNotification(state: ScannerUiState, hitsCount: Int): Notification {
         val testedFormatted = String.format(Locale.US, "%,d", state.tried)
         val speedFormatted = String.format(Locale.US, "%.1f/s", state.perSecond)
-        val contentText = "$testedFormatted tested ($speedFormatted) • $hitsCount hits • ${state.concurrency}x"
+        val tokenLabel = if (state.tokenDetectionEnabled) "+ERC20" else ""
+        val contentText = "$testedFormatted tested ($speedFormatted) • ${state.strategy.shortLabel}$tokenLabel • $hitsCount hits"
         val bigText = buildString {
             append(contentText)
             if (state.currentAddress.isNotEmpty()) {
@@ -273,9 +274,16 @@ class ScannerForegroundService : Service() {
     private fun postHitNotification(hit: Hit) {
         val manager = getSystemService(NotificationManager::class.java)
         val ethFormatted = Rpc.formatWeiToEth(hit.balanceWei)
+        val tokenSummary = if (hit.tokenHoldings.isNotEmpty()) {
+            " + " + hit.tokenHoldings.joinToString(", ") {
+                Rpc.formatTokenAmount(it.rawBalance, it.decimals, it.symbol)
+            }
+        } else {
+            ""
+        }
         val notification = NotificationCompat.Builder(this, Config.HIT_NOTIFICATION_CHANNEL_ID)
             .setContentTitle(getString(R.string.notif_hit_title))
-            .setContentText("${hit.address.take(12)}... • $ethFormatted (Nonce ${hit.nonce})")
+            .setContentText("${hit.address.take(12)}... • $ethFormatted$tokenSummary (Nonce ${hit.nonce})")
             .setSmallIcon(android.R.drawable.stat_sys_warning)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

@@ -29,6 +29,8 @@ data class ScannerUiState(
     val delayMs: Long = Config.DEFAULT_DELAY_MS,
     val addressesPerMnemonic: Int = Config.DEFAULT_ADDRESSES_PER_MNEMONIC,
     val concurrency: Int = Config.DEFAULT_CONCURRENCY,
+    val strategy: PhraseStrategy = PhraseStrategy.FULL_RANDOM,
+    val tokenDetectionEnabled: Boolean = Config.DEFAULT_TOKEN_DETECTION_ENABLED,
     val isBackgroundServiceActive: Boolean = false
 )
 
@@ -66,6 +68,12 @@ object ScannerEngine {
     @Volatile
     private var activeConcurrency: Int = Config.DEFAULT_CONCURRENCY
 
+    @Volatile
+    private var activeStrategy: PhraseStrategy = PhraseStrategy.FULL_RANDOM
+
+    @Volatile
+    private var activeTokenDetection: Boolean = Config.DEFAULT_TOKEN_DETECTION_ENABLED
+
     fun ensureInitialized(context: Context) {
         if (initialized.compareAndSet(false, true)) {
             val appCtx = context.applicationContext
@@ -78,6 +86,8 @@ object ScannerEngine {
             activeDelayMs = prefs.delayMs
             activeAddressesCount = prefs.addressesPerMnemonic
             activeConcurrency = prefs.concurrency
+            activeStrategy = prefs.strategy
+            activeTokenDetection = prefs.tokenDetectionEnabled
             triedCounter.set(prefs.totalTested)
             _uiState.update {
                 it.copy(
@@ -86,6 +96,8 @@ object ScannerEngine {
                     delayMs = prefs.delayMs,
                     addressesPerMnemonic = prefs.addressesPerMnemonic,
                     concurrency = prefs.concurrency,
+                    strategy = prefs.strategy,
+                    tokenDetectionEnabled = prefs.tokenDetectionEnabled,
                     statusLine = if (prefs.shouldRun) "Resuming background scan..." else "Idle"
                 )
             }
@@ -140,7 +152,8 @@ object ScannerEngine {
                             delay(waitUntil - now)
                         }
 
-                        val phrase = runCatching { Mnemonic.random() }.getOrNull() ?: continue
+                        val currentStrategy = activeStrategy
+                        val phrase = runCatching { Mnemonic.generate(currentStrategy) }.getOrNull() ?: continue
                         val addrCount = activeAddressesCount.coerceIn(1, 10)
                         val addresses = runCatching { Mnemonic.addresses(phrase, addrCount) }.getOrNull()
                             ?: continue
@@ -155,26 +168,47 @@ object ScannerEngine {
                             if (attempt > 0) {
                                 delay(400L * attempt)
                             }
-                            when (val result = rpc.checkAddressesBatch(addresses)) {
+                            val tokensToCheck = if (activeTokenDetection) Config.DEFAULT_TOKENS else emptyList()
+                            when (val result = rpc.checkAddressesBatch(addresses, tokensToCheck)) {
                                 is BatchRpcResult.Success -> {
                                     var hitFound = false
                                     for ((address, state) in result.states) {
                                         latestAddressRef.set(address)
-                                        if (state.balanceWei.signum() > 0 || state.nonce > 0L) {
+                                        val hasTokens = state.tokenBalances.any { it.rawBalance.signum() > 0 }
+                                        if (state.balanceWei.signum() > 0 || state.nonce > 0L || hasTokens) {
+                                            val holdings = state.tokenBalances
+                                                .filter { it.rawBalance.signum() > 0 }
+                                                .map {
+                                                    TokenHolding(
+                                                        symbol = it.spec.symbol,
+                                                        contractAddress = it.spec.contractAddress,
+                                                        rawBalance = it.rawBalance.toString(),
+                                                        decimals = it.spec.decimals
+                                                    )
+                                                }
                                             val hit = Hit(
                                                 mnemonic = phrase,
                                                 address = address,
                                                 balanceWei = state.balanceWei.toString(),
                                                 nonce = state.nonce,
-                                                timestamp = System.currentTimeMillis()
+                                                timestamp = System.currentTimeMillis(),
+                                                tokenHoldings = holdings,
+                                                strategyLabel = currentStrategy.shortLabel
                                             )
                                             recordHit(appCtx, hit)
-                                            latestStatusRef.set("HIT on ${address.take(8)}...!")
+                                            latestStatusRef.set(
+                                                if (holdings.isNotEmpty() && state.balanceWei.signum() == 0) {
+                                                    "TOKEN HIT (${holdings.first().symbol}) on ${address.take(8)}...!"
+                                                } else {
+                                                    "HIT on ${address.take(8)}...!"
+                                                }
+                                            )
                                             hitFound = true
                                         }
                                     }
                                     if (!hitFound) {
-                                        latestStatusRef.set("Scanning (${workerCount}x batch)...")
+                                        val tokenTag = if (tokensToCheck.isNotEmpty()) "+ERC20" else ""
+                                        latestStatusRef.set("Scanning ${currentStrategy.shortLabel}$tokenTag (${workerCount}x)")
                                     }
                                     triedCounter.incrementAndGet()
                                     sessionTestedCounter.incrementAndGet()
@@ -297,12 +331,45 @@ object ScannerEngine {
         }
     }
 
+    fun setStrategy(context: Context, strategy: PhraseStrategy) {
+        val appCtx = context.applicationContext
+        ensureInitialized(appCtx)
+        activeStrategy = strategy
+
+        val existing = Store.loadPrefs(appCtx)
+        Store.savePrefs(
+            appCtx,
+            existing.copy(
+                strategy = strategy,
+                totalTested = triedCounter.get()
+            )
+        )
+        _uiState.update { it.copy(strategy = strategy) }
+    }
+
+    fun setTokenDetection(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        ensureInitialized(appCtx)
+        activeTokenDetection = enabled
+
+        val existing = Store.loadPrefs(appCtx)
+        Store.savePrefs(
+            appCtx,
+            existing.copy(
+                tokenDetectionEnabled = enabled,
+                totalTested = triedCounter.get()
+            )
+        )
+        _uiState.update { it.copy(tokenDetectionEnabled = enabled) }
+    }
+
     fun updateSettings(
         context: Context,
         rpcUrl: String,
         delayMs: Long,
         addressesPerMnemonic: Int,
-        concurrency: Int
+        concurrency: Int,
+        tokenDetectionEnabled: Boolean = activeTokenDetection
     ) {
         val appCtx = context.applicationContext
         ensureInitialized(appCtx)
@@ -315,6 +382,7 @@ object ScannerEngine {
         activeDelayMs = delayMs
         activeAddressesCount = clampedAddr
         activeConcurrency = clampedConcurrency
+        activeTokenDetection = tokenDetectionEnabled
 
         val existing = Store.loadPrefs(appCtx)
         Store.savePrefs(
@@ -324,6 +392,7 @@ object ScannerEngine {
                 delayMs = delayMs,
                 addressesPerMnemonic = clampedAddr,
                 concurrency = clampedConcurrency,
+                tokenDetectionEnabled = tokenDetectionEnabled,
                 totalTested = triedCounter.get()
             )
         )
@@ -333,7 +402,8 @@ object ScannerEngine {
                 rpcUrl = cleanUrl,
                 delayMs = delayMs,
                 addressesPerMnemonic = clampedAddr,
-                concurrency = clampedConcurrency
+                concurrency = clampedConcurrency,
+                tokenDetectionEnabled = tokenDetectionEnabled
             )
         }
 
@@ -352,33 +422,45 @@ object ScannerEngine {
     }
 
     suspend fun performSingleTest(): SingleTestResult {
-        val phrase = runCatching { Mnemonic.random() }.getOrNull()
-            ?: return SingleTestResult.Failure("Error generating random mnemonic.")
+        val strategy = activeStrategy
+        val phrase = runCatching { Mnemonic.generate(strategy) }.getOrNull()
+            ?: return SingleTestResult.Failure("Error generating mnemonic.")
         val addr = runCatching { Mnemonic.addresses(phrase, 1).firstOrNull() }.getOrNull()
             ?: return SingleTestResult.Failure("Error deriving address for phrase.")
 
         latestPhraseRef.set(phrase)
         latestAddressRef.set(addr)
-        latestStatusRef.set("Testing single phrase...")
+        latestStatusRef.set("Testing single phrase (${strategy.shortLabel})...")
         _uiState.update {
             it.copy(
                 currentPhrase = phrase,
                 currentAddress = addr,
-                statusLine = "Testing single phrase..."
+                statusLine = "Testing single phrase (${strategy.shortLabel})..."
             )
         }
 
-        return when (val result = rpc.checkAddressesBatch(listOf(addr))) {
+        val tokensToCheck = if (activeTokenDetection) Config.DEFAULT_TOKENS else emptyList()
+        return when (val result = rpc.checkAddressesBatch(listOf(addr), tokensToCheck)) {
             is BatchRpcResult.Success -> {
                 val state = result.states[addr]
                     ?: return SingleTestResult.Failure("Empty RPC state for $addr")
                 latestStatusRef.set("Single test complete")
                 _uiState.update { it.copy(statusLine = "Single test complete") }
+                val holdings = state.tokenBalances.map {
+                    TokenHolding(
+                        symbol = it.spec.symbol,
+                        contractAddress = it.spec.contractAddress,
+                        rawBalance = it.rawBalance.toString(),
+                        decimals = it.spec.decimals
+                    )
+                }
                 SingleTestResult.Success(
                     phrase = phrase,
                     address = addr,
                     balanceWei = state.balanceWei.toString(),
-                    nonce = state.nonce
+                    nonce = state.nonce,
+                    tokenHoldings = holdings,
+                    strategyLabel = strategy.label
                 )
             }
             is BatchRpcResult.RateLimited -> {
@@ -402,7 +484,9 @@ sealed class SingleTestResult {
         val phrase: String,
         val address: String,
         val balanceWei: String,
-        val nonce: Long
+        val nonce: Long,
+        val tokenHoldings: List<TokenHolding> = emptyList(),
+        val strategyLabel: String = ""
     ) : SingleTestResult()
 
     data class Failure(val message: String) : SingleTestResult()

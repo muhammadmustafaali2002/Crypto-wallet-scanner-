@@ -8,12 +8,37 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class TokenHolding(
+    val symbol: String,
+    val contractAddress: String,
+    val rawBalance: String,
+    val decimals: Int
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("symbol", symbol)
+        put("contractAddress", contractAddress)
+        put("rawBalance", rawBalance)
+        put("decimals", decimals)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = TokenHolding(
+            symbol = o.getString("symbol"),
+            contractAddress = o.optString("contractAddress", ""),
+            rawBalance = o.optString("rawBalance", "0"),
+            decimals = o.optInt("decimals", 18)
+        )
+    }
+}
+
 data class Hit(
     val mnemonic: String,
     val address: String,
     val balanceWei: String,
     val nonce: Long,
-    val timestamp: Long
+    val timestamp: Long,
+    val tokenHoldings: List<TokenHolding> = emptyList(),
+    val strategyLabel: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("mnemonic", mnemonic)
@@ -21,16 +46,36 @@ data class Hit(
         put("balanceWei", balanceWei)
         put("nonce", nonce)
         put("timestamp", timestamp)
+        if (tokenHoldings.isNotEmpty()) {
+            val arr = JSONArray()
+            tokenHoldings.forEach { arr.put(it.toJson()) }
+            put("tokenHoldings", arr)
+        }
+        if (strategyLabel.isNotEmpty()) {
+            put("strategyLabel", strategyLabel)
+        }
     }
 
     companion object {
-        fun fromJson(o: JSONObject) = Hit(
-            mnemonic = o.getString("mnemonic"),
-            address = o.getString("address"),
-            balanceWei = o.optString("balanceWei", "0"),
-            nonce = o.optLong("nonce"),
-            timestamp = o.optLong("timestamp")
-        )
+        fun fromJson(o: JSONObject): Hit {
+            val tokensArr = o.optJSONArray("tokenHoldings")
+            val tokens = if (tokensArr != null) {
+                (0 until tokensArr.length()).mapNotNull { idx ->
+                    tokensArr.optJSONObject(idx)?.let { TokenHolding.fromJson(it) }
+                }
+            } else {
+                emptyList()
+            }
+            return Hit(
+                mnemonic = o.getString("mnemonic"),
+                address = o.getString("address"),
+                balanceWei = o.optString("balanceWei", "0"),
+                nonce = o.optLong("nonce"),
+                timestamp = o.optLong("timestamp"),
+                tokenHoldings = tokens,
+                strategyLabel = o.optString("strategyLabel", "")
+            )
+        }
     }
 }
 
@@ -40,7 +85,9 @@ data class ScannerPrefs(
     val delayMs: Long = Config.DEFAULT_DELAY_MS,
     val addressesPerMnemonic: Int = Config.DEFAULT_ADDRESSES_PER_MNEMONIC,
     val concurrency: Int = Config.DEFAULT_CONCURRENCY,
-    val totalTested: Long = 0L
+    val totalTested: Long = 0L,
+    val strategy: PhraseStrategy = PhraseStrategy.FULL_RANDOM,
+    val tokenDetectionEnabled: Boolean = Config.DEFAULT_TOKEN_DETECTION_ENABLED
 )
 
 object Store {
@@ -53,6 +100,8 @@ object Store {
     private const val KEY_ADDR_COUNT = "addresses_per_mnemonic"
     private const val KEY_CONCURRENCY = "concurrency"
     private const val KEY_TOTAL_TESTED = "total_tested"
+    private const val KEY_STRATEGY = "phrase_strategy"
+    private const val KEY_TOKEN_DETECTION = "token_detection_enabled"
 
     private val fileLock = Any()
 
@@ -91,7 +140,9 @@ object Store {
                 .coerceIn(1, 10),
             concurrency = prefs.getInt(KEY_CONCURRENCY, Config.DEFAULT_CONCURRENCY)
                 .coerceIn(1, 8),
-            totalTested = prefs.getLong(KEY_TOTAL_TESTED, 0L).coerceAtLeast(0L)
+            totalTested = prefs.getLong(KEY_TOTAL_TESTED, 0L).coerceAtLeast(0L),
+            strategy = PhraseStrategy.fromId(prefs.getString(KEY_STRATEGY, PhraseStrategy.FULL_RANDOM.id)),
+            tokenDetectionEnabled = prefs.getBoolean(KEY_TOKEN_DETECTION, Config.DEFAULT_TOKEN_DETECTION_ENABLED)
         )
     }
 
@@ -104,6 +155,8 @@ object Store {
             .putInt(KEY_ADDR_COUNT, state.addressesPerMnemonic)
             .putInt(KEY_CONCURRENCY, state.concurrency)
             .putLong(KEY_TOTAL_TESTED, state.totalTested)
+            .putString(KEY_STRATEGY, state.strategy.id)
+            .putBoolean(KEY_TOKEN_DETECTION, state.tokenDetectionEnabled)
             .apply()
     }
 
@@ -131,7 +184,16 @@ object Store {
             sb.append("Mnemonic: ${hit.mnemonic}\n")
             sb.append("Address:  ${hit.address}\n")
             sb.append("Balance:  ${hit.balanceWei} Wei (${Rpc.formatWeiToEth(hit.balanceWei)})\n")
+            if (hit.tokenHoldings.isNotEmpty()) {
+                val tokensSummary = hit.tokenHoldings.joinToString(", ") {
+                    Rpc.formatTokenAmount(it.rawBalance, it.decimals, it.symbol)
+                }
+                sb.append("Tokens:   $tokensSummary\n")
+            }
             sb.append("Nonce:    ${hit.nonce}\n")
+            if (hit.strategyLabel.isNotEmpty()) {
+                sb.append("Strategy: ${hit.strategyLabel}\n")
+            }
             sb.append("Date:     ${dateFormat.format(Date(hit.timestamp))}\n")
             sb.append("--------------------------------------------------\n")
         }

@@ -19,9 +19,15 @@ import java.math.RoundingMode
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
+data class TokenBalance(
+    val spec: TokenSpec,
+    val rawBalance: BigInteger
+)
+
 data class AddressState(
     val balanceWei: BigInteger,
-    val nonce: Long
+    val nonce: Long,
+    val tokenBalances: List<TokenBalance> = emptyList()
 )
 
 sealed class BatchRpcResult {
@@ -76,31 +82,61 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
         }
 
     /**
-     * Checks balance & nonce for all `addresses` in a single JSON-RPC 2.0 batch HTTP POST
-     * when supported by the endpoint, cutting round-trips by 50%–90%.
-     * Automatically falls back to concurrent single calls if the RPC rejects batch arrays.
+     * Checks ETH balance, tx nonce, and optional ERC-20 token balances (`eth_call balanceOf`)
+     * for all `addresses` in JSON-RPC 2.0 batch HTTP POST(s) when supported by the endpoint.
+     * Automatically chunks large batches and falls back to parallel single calls if batching is disabled.
      */
-    suspend fun checkAddressesBatch(addresses: List<String>): BatchRpcResult {
+    suspend fun checkAddressesBatch(
+        addresses: List<String>,
+        tokens: List<TokenSpec> = emptyList()
+    ): BatchRpcResult {
         if (addresses.isEmpty()) return BatchRpcResult.Success(emptyMap())
         val currentUrl = url
         val useBatch = batchSupportByUrl[currentUrl] ?: true
 
         if (useBatch) {
-            val batchAttempt = executeBatchPost(currentUrl, addresses)
+            val batchAttempt = executeChunkedBatch(currentUrl, addresses, tokens)
             if (batchAttempt != null) return batchAttempt
             // Fallback triggered only when endpoint explicitly rejects batch syntax
         }
 
-        return executeParallelFallback(addresses)
+        return executeParallelFallback(addresses, tokens)
+    }
+
+    private suspend fun executeChunkedBatch(
+        targetUrl: String,
+        addresses: List<String>,
+        tokens: List<TokenSpec>
+    ): BatchRpcResult? {
+        val callsPerAddress = 2 + tokens.size
+        val maxAddressesPerBatch = maxOf(1, Config.MAX_BATCH_RPC_ITEMS / callsPerAddress)
+        if (addresses.size <= maxAddressesPerBatch) {
+            return executeBatchPost(targetUrl, addresses, tokens)
+        }
+
+        val combined = LinkedHashMap<String, AddressState>(addresses.size)
+        for (chunk in addresses.chunked(maxAddressesPerBatch)) {
+            when (val res = executeBatchPost(targetUrl, chunk, tokens)) {
+                null -> return null // Fall back to single calls for the whole request
+                is BatchRpcResult.RateLimited -> return res
+                is BatchRpcResult.Error -> return res
+                is BatchRpcResult.Success -> combined.putAll(res.states)
+            }
+        }
+        return BatchRpcResult.Success(combined)
     }
 
     private suspend fun executeBatchPost(
         targetUrl: String,
-        addresses: List<String>
+        addresses: List<String>,
+        tokens: List<TokenSpec>
     ): BatchRpcResult? = withContext(Dispatchers.IO) {
+        val callsPerAddress = 2 + tokens.size
+        val expectedItems = addresses.size * callsPerAddress
         val batchArray = JSONArray()
+
         addresses.forEachIndexed { idx, address ->
-            val baseId = idx * 2
+            val baseId = idx * callsPerAddress
             batchArray.put(JSONObject().apply {
                 put("jsonrpc", "2.0")
                 put("id", baseId)
@@ -113,6 +149,21 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                 put("method", "eth_getTransactionCount")
                 put("params", JSONArray(listOf(address, "latest")))
             })
+            if (tokens.isNotEmpty()) {
+                val callData = encodeBalanceOfCallData(address)
+                tokens.forEachIndexed { tIdx, token ->
+                    val callObj = JSONObject().apply {
+                        put("to", token.contractAddress)
+                        put("data", callData)
+                    }
+                    batchArray.put(JSONObject().apply {
+                        put("jsonrpc", "2.0")
+                        put("id", baseId + 2 + tIdx)
+                        put("method", "eth_call")
+                        put("params", JSONArray(listOf(callObj, "latest")))
+                    })
+                }
+            }
         }
 
         val request = Request.Builder()
@@ -127,7 +178,6 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                     return@withContext BatchRpcResult.RateLimited((retryAfterSec * 1000L).coerceIn(1000L, 15000L))
                 }
                 if (response.code == 400 || response.code == 405 || response.code == 415) {
-                    // Some free/proxy nodes reject JSON-RPC batch arrays; fall back cleanly.
                     batchSupportByUrl[targetUrl] = false
                     return@withContext null
                 }
@@ -139,7 +189,6 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                     ?: return@withContext BatchRpcResult.Error("Empty RPC response")
 
                 if (!body.startsWith("[")) {
-                    // Single JSON error object (e.g., batching disabled on this RPC)
                     val obj = runCatching { JSONObject(body) }.getOrNull()
                     val errMsg = obj?.optJSONObject("error")?.optString("message").orEmpty()
                     if (isRateLimitMessage(errMsg)) {
@@ -150,11 +199,11 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                 }
 
                 val arr = JSONArray(body)
-                if (arr.length() != addresses.size * 2) {
-                    return@withContext BatchRpcResult.Error("Incomplete batch length (${arr.length()})")
+                if (arr.length() != expectedItems) {
+                    return@withContext BatchRpcResult.Error("Incomplete batch length (${arr.length()}/$expectedItems)")
                 }
-                val balances = HashMap<Int, BigInteger>(addresses.size)
-                val nonces = HashMap<Int, Long>(addresses.size)
+
+                val parsedValues = HashMap<Int, BigInteger>(expectedItems)
 
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i)
@@ -172,7 +221,7 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                         return@withContext BatchRpcResult.Error("Missing RPC id")
                     }
                     val id = item.optInt("id", -1)
-                    if (id !in 0 until (addresses.size * 2)) {
+                    if (id !in 0 until expectedItems) {
                         return@withContext BatchRpcResult.Error("Out-of-range RPC id: $id")
                     }
                     if (!item.has("result") || item.isNull("result")) {
@@ -184,22 +233,35 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                     }
                     val parsed = hexToBigInt(resultHex)
                         ?: return@withContext BatchRpcResult.Error("Malformed hex result")
-                    val addrIdx = id / 2
-                    if (id % 2 == 0) {
-                        balances[addrIdx] = parsed
-                    } else {
-                        nonces[addrIdx] = parsed.toLong()
-                    }
+                    parsedValues[id] = parsed
                 }
 
                 val out = LinkedHashMap<String, AddressState>(addresses.size)
                 addresses.forEachIndexed { idx, address ->
-                    val bal = balances[idx]
-                    val nonce = nonces[idx]
+                    val baseId = idx * callsPerAddress
+                    val bal = parsedValues[baseId]
+                    val nonce = parsedValues[baseId + 1]?.toLong()
                     if (bal == null || nonce == null) {
                         return@withContext BatchRpcResult.Error("Incomplete batch response")
                     }
-                    out[address] = AddressState(balanceWei = bal, nonce = nonce)
+                    val tokenBalances = if (tokens.isEmpty()) {
+                        emptyList()
+                    } else {
+                        val nonZero = ArrayList<TokenBalance>(2)
+                        tokens.forEachIndexed { tIdx, spec ->
+                            val raw = parsedValues[baseId + 2 + tIdx]
+                                ?: return@withContext BatchRpcResult.Error("Missing token result for ${spec.symbol}")
+                            if (raw.signum() > 0) {
+                                nonZero.add(TokenBalance(spec = spec, rawBalance = raw))
+                            }
+                        }
+                        nonZero
+                    }
+                    out[address] = AddressState(
+                        balanceWei = bal,
+                        nonce = nonce,
+                        tokenBalances = tokenBalances
+                    )
                 }
 
                 batchSupportByUrl[targetUrl] = true
@@ -210,27 +272,40 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
         }
     }
 
-    private suspend fun executeParallelFallback(addresses: List<String>): BatchRpcResult =
-        coroutineScope {
-            val checks = addresses.map { address ->
-                async {
-                    val balanceDeferred = async { balanceWei(address) }
-                    val nonceDeferred = async { nonce(address) }
-                    val bal = balanceDeferred.await()
-                    val nonce = nonceDeferred.await()
-                    address to (if (bal != null && nonce != null) AddressState(bal, nonce) else null)
+    private suspend fun executeParallelFallback(
+        addresses: List<String>,
+        tokens: List<TokenSpec>
+    ): BatchRpcResult = coroutineScope {
+        val checks = addresses.map { address ->
+            async {
+                val balanceDeferred = async { balanceWei(address) }
+                val nonceDeferred = async { nonce(address) }
+                val tokenDeferreds = tokens.map { spec ->
+                    async { spec to tokenBalance(address, spec.contractAddress) }
                 }
-            }.awaitAll()
-
-            val out = LinkedHashMap<String, AddressState>(addresses.size)
-            for ((address, state) in checks) {
-                if (state == null) {
-                    return@coroutineScope BatchRpcResult.Error("RPC query failed")
+                val bal = balanceDeferred.await()
+                val nonce = nonceDeferred.await()
+                val tokenResults = tokenDeferreds.awaitAll()
+                if (bal == null || nonce == null || tokenResults.any { it.second == null }) {
+                    address to null
+                } else {
+                    val nonZeroTokens = tokenResults.mapNotNull { (spec, raw) ->
+                        if (raw != null && raw.signum() > 0) TokenBalance(spec, raw) else null
+                    }
+                    address to AddressState(bal, nonce, nonZeroTokens)
                 }
-                out[address] = state
             }
-            BatchRpcResult.Success(out)
+        }.awaitAll()
+
+        val out = LinkedHashMap<String, AddressState>(addresses.size)
+        for ((address, state) in checks) {
+            if (state == null) {
+                return@coroutineScope BatchRpcResult.Error("RPC query failed")
+            }
+            out[address] = state
         }
+        BatchRpcResult.Success(out)
+    }
 
     private fun isRateLimitMessage(msg: String): Boolean {
         return msg.contains("rate", ignoreCase = true) ||
@@ -252,6 +327,14 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
     suspend fun nonce(address: String): Long? =
         call("eth_getTransactionCount", listOf(address, "latest"))?.let(::hexToBigInt)?.toLong()
 
+    suspend fun tokenBalance(ownerAddress: String, tokenContract: String): BigInteger? {
+        val callObj = JSONObject().apply {
+            put("to", tokenContract)
+            put("data", encodeBalanceOfCallData(ownerAddress))
+        }
+        return call("eth_call", listOf(callObj, "latest"))?.let(::hexToBigInt)
+    }
+
     suspend fun testConnection(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         val result = call("eth_blockNumber", emptyList())
@@ -265,6 +348,13 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
     }
 
     companion object {
+        private const val BALANCE_OF_SELECTOR = "0x70a08231000000000000000000000000"
+
+        fun encodeBalanceOfCallData(address: String): String {
+            val clean = address.trim().removePrefix("0x").removePrefix("0X").lowercase()
+            return BALANCE_OF_SELECTOR + clean.padStart(40, '0')
+        }
+
         fun formatWeiToEth(weiStr: String): String {
             return try {
                 val wei = BigDecimal(weiStr)
@@ -273,6 +363,17 @@ class Rpc(@Volatile var url: String = Config.DEFAULT_RPC_URL) {
                 "${eth.stripTrailingZeros().toPlainString()} ETH"
             } catch (e: Exception) {
                 "$weiStr wei"
+            }
+        }
+
+        fun formatTokenAmount(rawBalance: String, decimals: Int, symbol: String): String {
+            return try {
+                val raw = BigDecimal(rawBalance)
+                val divisor = BigDecimal.TEN.pow(decimals.coerceIn(0, 36))
+                val scaled = raw.divide(divisor, minOf(6, decimals).coerceAtLeast(2), RoundingMode.HALF_UP)
+                "${scaled.stripTrailingZeros().toPlainString()} $symbol"
+            } catch (e: Exception) {
+                "$rawBalance $symbol"
             }
         }
     }

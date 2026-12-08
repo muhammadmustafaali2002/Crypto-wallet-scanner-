@@ -16,7 +16,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -28,6 +27,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -44,6 +44,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Token
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -65,6 +67,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mnemonicbrute.Config
 import com.example.mnemonicbrute.Hit
+import com.example.mnemonicbrute.PhraseStrategy
 import com.example.mnemonicbrute.Rpc
 import com.example.mnemonicbrute.ScannerUiState
 import com.example.mnemonicbrute.Store
@@ -93,7 +96,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Keep background foreground service alive and UI synced if user hasn't stopped in dashboard
         viewModel.syncServiceIfNeeded()
     }
 
@@ -211,10 +213,19 @@ class MainActivity : ComponentActivity() {
                     if (uiState.running) {
                         item(key = "bg_banner") {
                             BackgroundServiceBanner(
-                                concurrency = uiState.concurrency,
+                                uiState = uiState,
                                 notificationsDisabled = notificationDenied
                             )
                         }
+                    }
+
+                    item(key = "strategy_selector") {
+                        StrategySelectorCard(
+                            selectedStrategy = uiState.strategy,
+                            tokenDetectionEnabled = uiState.tokenDetectionEnabled,
+                            onSelectStrategy = { viewModel.setStrategy(it) },
+                            onToggleTokenDetection = { viewModel.setTokenDetection(!uiState.tokenDetectionEnabled) }
+                        )
                     }
 
                     item(key = "live_phrase") {
@@ -223,6 +234,8 @@ class MainActivity : ComponentActivity() {
                             address = uiState.currentAddress,
                             running = uiState.running,
                             status = uiState.statusLine,
+                            strategy = uiState.strategy,
+                            tokenDetectionEnabled = uiState.tokenDetectionEnabled,
                             onCopy = { copyToClipboard("Seed Phrase", uiState.currentPhrase) }
                         )
                     }
@@ -279,7 +292,7 @@ class MainActivity : ComponentActivity() {
 
                     if (hits.isEmpty()) {
                         item(key = "empty_hits") {
-                            EmptyHitsCard()
+                            EmptyHitsCard(tokenDetectionEnabled = uiState.tokenDetectionEnabled)
                         }
                     } else {
                         items(hits, key = { it.timestamp.toString() + it.address }) { hit ->
@@ -295,16 +308,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // Settings Dialog
         if (showSettingsDialog) {
             SettingsDialog(
                 currentRpc = uiState.rpcUrl,
                 currentDelay = uiState.delayMs,
                 currentAddressesCount = uiState.addressesPerMnemonic,
                 currentConcurrency = uiState.concurrency,
+                currentTokenDetection = uiState.tokenDetectionEnabled,
                 onDismiss = { showSettingsDialog = false },
-                onSave = { newRpc, newDelay, newAddresses, newConcurrency ->
-                    viewModel.updateSettings(newRpc, newDelay, newAddresses, newConcurrency)
+                onSave = { newRpc, newDelay, newAddresses, newConcurrency, newTokenDetection ->
+                    viewModel.updateSettings(newRpc, newDelay, newAddresses, newConcurrency, newTokenDetection)
                     showSettingsDialog = false
                     Toast.makeText(context, "Settings updated", Toast.LENGTH_SHORT).show()
                 },
@@ -314,7 +327,6 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // Clear Confirmation Dialog
         if (showClearConfirm) {
             AlertDialog(
                 onDismissRequest = { showClearConfirm = false },
@@ -340,7 +352,6 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        // Single Test Result Dialog
         singleTestModalText?.let { text ->
             AlertDialog(
                 onDismissRequest = { singleTestModalText = null },
@@ -364,8 +375,118 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun StrategySelectorCard(
+        selectedStrategy: PhraseStrategy,
+        tokenDetectionEnabled: Boolean,
+        onSelectStrategy: (PhraseStrategy) -> Unit,
+        onToggleTokenDetection: () -> Unit
+    ) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("strategy_selector_card"),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface
+            ),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "PHRASE STRATEGY",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    val tokenColor = if (tokenDetectionEnabled) EmeraldSuccess else MaterialTheme.colorScheme.outline
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(onClick = onToggleTokenDetection)
+                            .testTag("token_toggle_pill"),
+                        color = tokenColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, tokenColor.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Token,
+                                contentDescription = "Toggle ERC-20 token detection",
+                                tint = tokenColor,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (tokenDetectionEnabled) "ERC-20 ON (${Config.DEFAULT_TOKENS.size})" else "ERC-20 OFF",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = tokenColor
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(PhraseStrategy.entries, key = { it.id }) { strategy ->
+                        val isSelected = strategy == selectedStrategy
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectStrategy(strategy) },
+                            modifier = Modifier.testTag("strategy_chip_${strategy.id}"),
+                            label = {
+                                Text(
+                                    text = strategy.shortLabel,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                selectedLabelColor = MaterialTheme.colorScheme.primary
+                            )
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+
+                Text(
+                    text = "${selectedStrategy.label}: ${selectedStrategy.description}",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    lineHeight = 14.sp,
+                    modifier = Modifier.testTag("strategy_description")
+                )
+            }
+        }
+    }
+
+    @Composable
     private fun BackgroundServiceBanner(
-        concurrency: Int,
+        uiState: ScannerUiState,
         notificationsDisabled: Boolean
     ) {
         Surface(
@@ -390,8 +511,9 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(6.dp))
+                        val modeTag = if (uiState.tokenDetectionEnabled) "+ERC20" else "ETH"
                         Text(
-                            text = "${stringResource(R.string.bg_service_active)} (${concurrency}x batch)",
+                            text = "${stringResource(R.string.bg_service_active)} (${uiState.concurrency}x • $modeTag)",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = EmeraldSuccess
@@ -553,6 +675,8 @@ class MainActivity : ComponentActivity() {
         address: String,
         running: Boolean,
         status: String,
+        strategy: PhraseStrategy,
+        tokenDetectionEnabled: Boolean,
         onCopy: () -> Unit
     ) {
         Card(
@@ -573,12 +697,27 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "LIVE SEED PHRASE",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "LIVE SEED PHRASE",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (tokenDetectionEnabled) "${strategy.shortLabel} + ERC20" else strategy.shortLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     if (phrase.isNotEmpty()) {
                         IconButton(
                             onClick = onCopy,
@@ -783,7 +922,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun EmptyHitsCard() {
+    private fun EmptyHitsCard(tokenDetectionEnabled: Boolean) {
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
@@ -811,8 +950,13 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(Modifier.height(4.dp))
+                val tokenText = if (tokenDetectionEnabled) {
+                    "or ERC-20 token balance > 0 (USDT, USDC, WBTC, WETH, DAI, LINK)"
+                } else {
+                    "(enable ERC-20 detection to also scan token balances)"
+                }
                 Text(
-                    text = "BIP-39 mnemonic phrases are generated with 128-bit cryptographic entropy (2¹²⁸ space). Any address with balance > 0 or transaction nonce > 0 will be preserved here automatically.",
+                    text = "Switch between 128-Bit Random and Low-Entropy strategies above. Any address with ETH balance > 0, tx nonce > 0, $tokenText registers here automatically.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -822,6 +966,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun HitCard(
         hit: Hit,
@@ -830,7 +975,9 @@ class MainActivity : ComponentActivity() {
         onOpenEtherscan: () -> Unit
     ) {
         Card(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("hit_card_${hit.address}"),
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surface
             ),
@@ -852,11 +999,29 @@ class MainActivity : ComponentActivity() {
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "DISCOVERED WALLET",
+                            text = if (hit.tokenHoldings.isNotEmpty() && hit.balanceWei == "0") {
+                                "TOKEN WALLET HIT"
+                            } else {
+                                "DISCOVERED WALLET"
+                            },
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = EmeraldSuccess
                         )
+                        if (hit.strategyLabel.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = hit.strategyLabel,
+                                    fontSize = 9.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                     }
 
                     Text(
@@ -905,7 +1070,7 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Balance: ${Rpc.formatWeiToEth(hit.balanceWei)} (${hit.balanceWei} wei)",
+                        text = "ETH: ${Rpc.formatWeiToEth(hit.balanceWei)} (${hit.balanceWei} wei)",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
@@ -915,6 +1080,38 @@ class MainActivity : ComponentActivity() {
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+
+                if (hit.tokenHoldings.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        hit.tokenHoldings.forEach { token ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                                )
+                            ) {
+                                Text(
+                                    text = Rpc.formatTokenAmount(
+                                        token.rawBalance,
+                                        token.decimals,
+                                        token.symbol
+                                    ),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Spacer(Modifier.height(10.dp))
@@ -971,8 +1168,9 @@ class MainActivity : ComponentActivity() {
         currentDelay: Long,
         currentAddressesCount: Int,
         currentConcurrency: Int,
+        currentTokenDetection: Boolean,
         onDismiss: () -> Unit,
-        onSave: (String, Long, Int, Int) -> Unit,
+        onSave: (String, Long, Int, Int, Boolean) -> Unit,
         onTestRpc: (String, (Boolean, String) -> Unit) -> Unit
     ) {
         var selectedRpc by remember { mutableStateOf(currentRpc) }
@@ -980,6 +1178,7 @@ class MainActivity : ComponentActivity() {
         var selectedDelay by remember { mutableStateOf(currentDelay) }
         var selectedAddresses by remember { mutableStateOf(currentAddressesCount) }
         var selectedConcurrency by remember { mutableStateOf(currentConcurrency) }
+        var tokenDetection by remember { mutableStateOf(currentTokenDetection) }
 
         var testMessage by remember { mutableStateOf<String?>(null) }
         var isTesting by remember { mutableStateOf(false) }
@@ -1086,6 +1285,33 @@ class MainActivity : ComponentActivity() {
 
                     HorizontalDivider(Modifier.padding(vertical = 12.dp))
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Detect ERC-20 Token Balances",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = Config.DEFAULT_TOKENS.joinToString(", ") { it.symbol },
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = tokenDetection,
+                            onCheckedChange = { tokenDetection = it },
+                            modifier = Modifier.testTag("token_detection_switch")
+                        )
+                    }
+
+                    HorizontalDivider(Modifier.padding(vertical = 12.dp))
+
                     Text(
                         text = "Parallel Background Workers",
                         fontWeight = FontWeight.SemiBold,
@@ -1145,7 +1371,7 @@ class MainActivity : ComponentActivity() {
             confirmButton = {
                 Button(
                     onClick = {
-                        onSave(customRpcText.trim(), selectedDelay, selectedAddresses, selectedConcurrency)
+                        onSave(customRpcText.trim(), selectedDelay, selectedAddresses, selectedConcurrency, tokenDetection)
                     },
                     modifier = Modifier.testTag("save_settings_button")
                 ) {
